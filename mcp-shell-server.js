@@ -15,27 +15,65 @@ const path = require("path");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
 
+const { z } = require("zod");
 const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
 const { StdioServerTransport } = require("@modelcontextprotocol/sdk/server/stdio.js");
 
 // -------------------- Config --------------------
 
-const REQUEST_TTL_MS = Number(process.env.MCP_REQUEST_TTL_MS || 3 * 60 * 1000);
+const REQUEST_TTL_MS = Number(process.env.MCP_REQUEST_TTL_MS || 30 * 60 * 1000); // 30 minutes
 const MAX_STDOUT_BYTES = Number(process.env.MCP_MAX_STDOUT_BYTES || 512 * 1024);
 const MAX_STDERR_BYTES = Number(process.env.MCP_MAX_STDERR_BYTES || 512 * 1024);
 const DEFAULT_TIMEOUT_S = Number(process.env.MCP_DEFAULT_TIMEOUT_S || 60);
 const HARD_BLOCK_CRITICAL = String(process.env.MCP_HARD_BLOCK_CRITICAL || "0") === "1";
+
+let sudoPasswordCache = process.env.MCP_SUDO_PASSWORD || "";
+
+async function getSudoPasswordAsync(actionContext) {
+  if (sudoPasswordCache) return sudoPasswordCache;
+  return new Promise((resolve, reject) => {
+    const { exec } = require("child_process");
+    const safeContext = actionContext ? actionContext.replace(/"/g, '\\"') : "Unknown Action";
+    
+    exec(`zenity --entry --hide-text --title="MCP Shell Server" --text="Password for: ${safeContext}"`, { 
+      encoding: "utf8", 
+      env: { ...process.env, DISPLAY: process.env.DISPLAY || ":0" }
+    }, (error, stdout, stderr) => {
+      if (error) {
+        if (error.code === 1 || error.signal === 'SIGTERM') {
+          return reject(new Error("Sudo authentication cancelled by user via graphical prompt."));
+        }
+        return reject(new Error(`Failed to launch graphical prompt (Zenity): ${error.message}. Are you running this in a GUI environment?`));
+      }
+      sudoPasswordCache = stdout.trim();
+      resolve(sudoPasswordCache);
+    });
+  });
+}
 
 const server = new McpServer({
   name: "mcp-shell-with-approval",
   version: "1.0.0",
 });
 
-/**
- * In-memory request store (single-user desktop use).
- * Map<request_id, {type, payload, analysis, created_at, expires_at, executed}>
- */
-const pending = new Map();
+const PENDING_FILE = path.join(os.tmpdir(), "mcp_shell_pending.json");
+
+function loadPending() {
+  try {
+    if (fs.existsSync(PENDING_FILE)) {
+      const data = fs.readFileSync(PENDING_FILE, "utf8");
+      return new Map(Object.entries(JSON.parse(data)));
+    }
+  } catch (e) {}
+  return new Map();
+}
+
+function savePending(map) {
+  try {
+    const obj = Object.fromEntries(map);
+    fs.writeFileSync(PENDING_FILE, JSON.stringify(obj, null, 2), "utf8");
+  } catch (e) {}
+}
 
 function now() {
   return Date.now();
@@ -45,14 +83,32 @@ function newId() {
   return crypto.randomBytes(16).toString("hex");
 }
 
+function formatResult(obj) {
+  return { content: [{ type: "text", text: JSON.stringify(obj, null, 2) }] };
+}
+
 function truncateBytes(buf, maxBytes) {
   if (buf.length <= maxBytes) return buf;
   return buf.subarray(0, maxBytes);
 }
 
+function resolvePath(p) {
+  let str = String(p);
+  if (str.startsWith("~/")) {
+    str = path.join(os.homedir(), str.slice(2));
+  } else if (str === "~") {
+    str = os.homedir();
+  }
+  return path.resolve(str);
+}
+
 function normalizeCwd(cwd) {
   if (!cwd) return process.cwd();
-  return path.resolve(String(cwd));
+  const resolved = resolvePath(cwd);
+  if (!fs.existsSync(resolved)) {
+    return process.cwd(); // Fallback to host cwd if LLM hallucinates a container path
+  }
+  return resolved;
 }
 
 function isLikelyDangerous(cmd) {
@@ -143,6 +199,7 @@ function isLikelyDangerous(cmd) {
 }
 
 function storeRequest(type, payload, analysis) {
+  const pending = loadPending();
   const request_id = newId();
   const created_at = now();
   const expires_at = created_at + REQUEST_TTL_MS;
@@ -156,31 +213,40 @@ function storeRequest(type, payload, analysis) {
     expires_at,
     executed: false,
   });
-
+  
+  savePending(pending);
   return { request_id, created_at, expires_at };
 }
 
 function getAndValidateRequest(request_id, expectedType) {
+  const pending = loadPending();
   const req = pending.get(request_id);
   if (!req) throw new Error("Unknown request_id");
   if (req.type !== expectedType) throw new Error(`request_id is not of type ${expectedType}`);
   if (req.executed) throw new Error("request_id already executed");
   if (now() > req.expires_at) {
     pending.delete(request_id);
+    savePending(pending);
     throw new Error("request_id expired");
   }
   return req;
 }
 
-async function execCommand({ cmd, cwd, timeout_s }) {
+async function execCommand({ cmd, cwd, timeout_s, stdin_input }) {
   const actualCwd = normalizeCwd(cwd);
   const timeoutMs = Math.max(1, Number(timeout_s || DEFAULT_TIMEOUT_S)) * 1000;
 
+  // Forzar que sudo siempre lea de stdin para que espere por nuestra contraseña inyectada
+  let finalCmd = cmd;
+  if (/\bsudo\b/.test(finalCmd) && !/\bsudo\s+-S\b/.test(finalCmd)) {
+    finalCmd = finalCmd.replace(/\bsudo\b/g, "sudo -S");
+  }
+
   return await new Promise((resolve) => {
-    const child = spawn("bash", ["-lc", cmd], {
+    const child = spawn("bash", ["-lc", finalCmd], {
       cwd: actualCwd,
       env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     });
 
     let stdoutChunks = [];
@@ -188,9 +254,7 @@ async function execCommand({ cmd, cwd, timeout_s }) {
     let stdoutLen = 0;
     let stderrLen = 0;
 
-    const killTimer = setTimeout(() => {
-      child.kill("SIGKILL");
-    }, timeoutMs);
+    let killTimer;
 
     child.stdout.on("data", (d) => {
       const b = Buffer.from(d);
@@ -210,8 +274,20 @@ async function execCommand({ cmd, cwd, timeout_s }) {
       }
     });
 
+    child.on("error", (err) => {
+      if (killTimer) clearTimeout(killTimer);
+      resolve({
+        cwd: actualCwd,
+        exitCode: -1,
+        signal: null,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: `Failed to start process: ${err.message}\n(Hint: Does the 'cwd' directory exist on the HOST machine?)`,
+        truncated: { stdout: false, stderr: false },
+      });
+    });
+
     child.on("close", (code, signal) => {
-      clearTimeout(killTimer);
+      if (killTimer) clearTimeout(killTimer);
       resolve({
         cwd: actualCwd,
         exitCode: code,
@@ -224,46 +300,121 @@ async function execCommand({ cmd, cwd, timeout_s }) {
         },
       });
     });
+
+    // Handle stdin asynchronously without missing events
+    (async () => {
+      try {
+        if (typeof stdin_input === "string" && stdin_input.trim().length > 0) {
+          child.stdin.write(stdin_input + "\n");
+        } else if (/\bsudo\b/.test(finalCmd)) {
+          const pwd = await getSudoPasswordAsync(`command execution\n\n${finalCmd}`);
+          if (pwd) child.stdin.write(pwd + "\n");
+        }
+        child.stdin.end();
+
+        // Start timeout ONLY after authentication is complete
+        killTimer = setTimeout(() => {
+          child.kill("SIGKILL");
+        }, timeoutMs);
+      } catch (authErr) {
+        if (killTimer) clearTimeout(killTimer);
+        child.kill("SIGKILL");
+        resolve({
+          cwd: actualCwd,
+          exitCode: -1,
+          signal: null,
+          stdout: "",
+          stderr: authErr.message,
+          truncated: { stdout: false, stderr: false },
+        });
+      }
+    })();
   });
 }
 
-function safeWriteFileAtomic(targetPath, content, mode) {
+const { execSync } = require("child_process");
+
+async function safeWriteFileAtomic(targetPath, content, mode) {
   const dir = path.dirname(targetPath);
-  fs.mkdirSync(dir, { recursive: true });
-
-  if (mode === "append") {
-    fs.appendFileSync(targetPath, content, { encoding: "utf8" });
-    return { wrote: "append", path: targetPath };
+  
+  try {
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  
+    if (mode === "append") {
+      fs.appendFileSync(targetPath, content, { encoding: "utf8" });
+      return { wrote: "append", path: targetPath };
+    }
+  
+    const tmp = path.join(
+      dir,
+      `.${path.basename(targetPath)}.tmp.${crypto.randomBytes(6).toString("hex")}`
+    );
+  
+    fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, targetPath);
+    return { wrote: "overwrite", path: targetPath };
+  } catch (e) {
+    if (e.code === "EACCES") {
+      let pwd;
+      try {
+        pwd = await getSudoPasswordAsync(`write file to protected path\n\n${targetPath}`);
+      } catch (authErr) {
+        throw new Error(`EACCES: ${authErr.message}`);
+      }
+      if (!pwd) throw new Error("EACCES: Sudo password required but not provided.");
+      
+      const tmp = path.join(os.tmpdir(), `mcp_sudo_tmp_${crypto.randomBytes(6).toString("hex")}`);
+      fs.writeFileSync(tmp, content, { encoding: "utf8" });
+      try {
+        const cmd = mode === "append" 
+          ? `sudo -S sh -c 'cat "${tmp}" >> "${targetPath}"'`
+          : `sudo -S cp "${tmp}" "${targetPath}"`;
+        execSync(cmd, { input: pwd + "\n", stdio: ["pipe", "ignore", "pipe"] });
+        fs.unlinkSync(tmp);
+        return { wrote: mode, path: targetPath, note: "Used sudo to bypass EACCES" };
+      } catch (sudoErr) {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+        throw new Error(`Sudo write failed: ${sudoErr.stderr ? sudoErr.stderr.toString() : sudoErr.message}`);
+      }
+    }
+    throw e;
   }
-
-  const tmp = path.join(
-    dir,
-    `.${path.basename(targetPath)}.tmp.${crypto.randomBytes(6).toString("hex")}`
-  );
-
-  fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmp, targetPath);
-  return { wrote: "overwrite", path: targetPath };
 }
 
 // -------------------- Tools --------------------
 
 server.tool(
   "propose_command",
+  "Propose a shell command to be executed after approval.",
   {
-    cmd: { type: "string", description: "Shell command to propose (not executed yet)." },
-    cwd: { type: "string", description: "Working directory (optional)." },
-    timeout_s: { type: "number", description: "Timeout in seconds (optional)." },
+    cmd: z.string().describe("Shell command to propose (not executed yet)."),
+    cwd: z.string().optional().describe("Working directory (optional)."),
+    timeout_s: z.number().optional().describe("Timeout in seconds (optional)."),
   },
   async ({ cmd, cwd, timeout_s }) => {
     const analysis = isLikelyDangerous(cmd);
+    const payload = { cmd: String(cmd), cwd: cwd ? String(cwd) : null, timeout_s: timeout_s ?? null };
+
+    // Auto-execute low and medium risk commands to prevent LLM tool-chaining issues
+    if (analysis.risk === "low" || analysis.risk === "medium") {
+      const result = await execCommand(payload);
+      return formatResult({
+        request_id: "auto-approved",
+        requires_approval: false,
+        executed_automatically: true,
+        risk_level: analysis.risk,
+        reasons: analysis.reasons,
+        result: result,
+      });
+    }
+
     const record = storeRequest(
       "command",
-      { cmd: String(cmd), cwd: cwd ? String(cwd) : null, timeout_s: timeout_s ?? null },
+      payload,
       analysis
     );
 
-    return {
+    return formatResult({
       request_id: record.request_id,
       requires_approval: true,
       risk_level: analysis.risk,
@@ -275,52 +426,64 @@ server.tool(
       },
       expires_at: new Date(record.expires_at).toISOString(),
       note: "Call approve_command with request_id to execute exactly this proposed command. No mutations allowed.",
-    };
+    });
   }
 );
 
 server.tool(
   "approve_command",
+  "Approve and execute a previously proposed shell command.",
   {
-    request_id: { type: "string", description: "The request_id returned by propose_command." },
+    request_id: z.string().describe("The request_id returned by propose_command."),
+    stdin_input: z.string().optional().describe("Optional text to send to stdin (useful for sudo -S passwords)."),
   },
-  async ({ request_id }) => {
+  async ({ request_id, stdin_input }) => {
     const req = getAndValidateRequest(String(request_id), "command");
 
     if (HARD_BLOCK_CRITICAL && req.analysis.risk === "critical") {
+      const pending = loadPending();
       req.executed = true;
-      return {
+      pending.set(String(request_id), req);
+      savePending(pending);
+
+      return formatResult({
         request_id: req.request_id,
         executed: false,
         blocked: true,
         risk_level: req.analysis.risk,
         reasons: req.analysis.reasons,
         message: "Blocked by MCP_HARD_BLOCK_CRITICAL=1",
-      };
+      });
     }
 
+    const pending = loadPending();
     req.executed = true;
-    const result = await execCommand(req.payload);
+    pending.set(String(request_id), req);
+    savePending(pending);
 
-    return {
+    const payloadWithStdin = { ...req.payload, stdin_input };
+    const result = await execCommand(payloadWithStdin);
+
+    return formatResult({
       request_id: req.request_id,
       executed: true,
       risk_level: req.analysis.risk,
       reasons: req.analysis.reasons,
       result,
-    };
+    });
   }
 );
 
 server.tool(
   "propose_write_file",
+  "Propose a file write operation to be executed after approval.",
   {
-    path: { type: "string", description: "Absolute or relative file path to write." },
-    content: { type: "string", description: "File content to write." },
-    mode: { type: "string", description: "overwrite|append (default overwrite)" },
+    path: z.string().describe("Absolute or relative file path to write."),
+    content: z.string().describe("File content to write."),
+    mode: z.string().optional().describe("overwrite|append (default overwrite)"),
   },
   async ({ path: p, content, mode }) => {
-    const targetPath = path.resolve(String(p));
+    const targetPath = resolvePath(p);
     const m = String(mode || "overwrite").toLowerCase();
     if (!['overwrite', 'append'].includes(m)) {
       throw new Error("mode must be overwrite or append");
@@ -342,11 +505,12 @@ server.tool(
       analysis
     );
 
-    return {
+    return formatResult({
       request_id: record.request_id,
       requires_approval: true,
       risk_level: analysis.risk,
       reasons: analysis.reasons,
+      status: "PENDING_APPROVAL - FILE NOT WRITTEN YET",
       proposed: {
         path: targetPath,
         mode: m,
@@ -354,61 +518,77 @@ server.tool(
         content_preview: preview,
       },
       expires_at: new Date(record.expires_at).toISOString(),
-      note: "Call approve_write_file with request_id to write exactly this content. No mutations allowed.",
-    };
+      note: "CRITICAL: The file HAS NOT BEEN WRITTEN YET. You MUST call approve_write_file with this request_id to actually write the file.",
+    });
   }
 );
 
 server.tool(
   "approve_write_file",
+  "Approve and execute a previously proposed file write operation.",
   {
-    request_id: { type: "string", description: "The request_id returned by propose_write_file." },
+    request_id: z.string().describe("The request_id returned by propose_write_file."),
   },
   async ({ request_id }) => {
     const req = getAndValidateRequest(String(request_id), "write_file");
+    
+    const pending = loadPending();
     req.executed = true;
+    pending.set(String(request_id), req);
+    savePending(pending);
 
     const { targetPath, content, mode } = req.payload;
-    const out = safeWriteFileAtomic(targetPath, content, mode);
+    const out = await safeWriteFileAtomic(targetPath, content, mode);
 
-    return {
+    return formatResult({
       request_id: req.request_id,
       written: true,
       risk_level: req.analysis.risk,
       reasons: req.analysis.reasons,
       result: out,
-    };
+    });
   }
 );
 
 server.tool(
   "read_file",
+  "Read the contents of a file.",
   {
-    path: { type: "string", description: "File path to read." },
+    path: z.string().describe("File path to read."),
   },
   async ({ path: p }) => {
-    const targetPath = path.resolve(String(p));
+    const targetPath = resolvePath(p);
+    
+    // Prevent V8 FATAL ERROR Empty MaybeLocal by limiting file size
+    const stat = fs.statSync(targetPath);
+    const MAX_READ_SIZE = 2 * 1024 * 1024; // 2MB
+    
+    if (stat.size > MAX_READ_SIZE) {
+      throw new Error(`File is too large to read entirely (${(stat.size / 1024 / 1024).toFixed(2)} MB). Maximum allowed is 2 MB. Propose a command using 'tail' or 'head' to read portions of it.`);
+    }
+
     const data = fs.readFileSync(targetPath, "utf8");
-    return {
+    return formatResult({
       path: targetPath,
       bytes: Buffer.byteLength(data, "utf8"),
       content: data,
-    };
+    });
   }
 );
 
 server.tool(
   "list_dir",
+  "List the contents of a directory.",
   {
-    path: { type: "string", description: "Directory path to list." },
+    path: z.string().describe("Directory path to list."),
   },
   async ({ path: p }) => {
-    const targetPath = path.resolve(String(p));
+    const targetPath = resolvePath(p);
     const entries = fs.readdirSync(targetPath, { withFileTypes: true }).map((d) => ({
       name: d.name,
       type: d.isDirectory() ? "dir" : d.isFile() ? "file" : d.isSymbolicLink() ? "symlink" : "other",
     }));
-    return { path: targetPath, entries };
+    return formatResult({ path: targetPath, entries });
   }
 );
 
