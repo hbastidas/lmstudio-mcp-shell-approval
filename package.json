@@ -1,0 +1,29 @@
+{
+  "name": "lmstudio-mcp-shell-approval",
+  "version": "1.0.0",
+  "description": "LM Studio MCP stdio server (Node) providing shell + file tools with explicit two-step approval.",
+  "license": "MIT",
+  "author": "hbastidas",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hbastidas/lmstudio-mcp-shell-approval.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hbastidas/lmstudio-mcp-shell-approval/issues"
+  },
+  "homepage": "https://github.com/hbastidas/lmstudio-mcp-shell-approval#readme",
+  "type": "commonjs",
+  "main": "mcp-shell-server.js",
+  "bin": {
+    "lmstudio-mcp-shell-approval": "./mcp-shell-server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node mcp-shell-server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  }
+}
